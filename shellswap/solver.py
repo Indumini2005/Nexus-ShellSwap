@@ -89,10 +89,16 @@ def solve_vacancy_chain(
     blocked_aisles: set[int] | None = None,
     top_upgrade_branch: int = 12,
     top_demote_branch: int = 10,
+    excluded_bins: set[str] | None = None,
 ) -> Optional[ProposedChain]:
     """Find the highest net-benefit rule-checked vacancy chain (2 <= k <= 5) starting at vacancy_bin_id.
 
     Returns None ("no chain") if no valid chain yields positive net benefit above move cost.
+
+    excluded_bins: bins the DFS may never use as a move source. Pass the previous chain's
+    from_bin set here to force a genuinely different chain -- this is what powers the
+    planner's "Suggest another set of moves" action: it does not just re-run the same
+    search, it re-searches with the previously offered sources permanently off the table.
     """
     blocked_aisles = blocked_aisles or set()
     if vacancy_bin_id not in bins_by_id:
@@ -148,8 +154,9 @@ def solve_vacancy_chain(
     best_moves: Optional[list[SwapMove]] = None
     best_validation: Optional[ValidationResult] = None
 
-    # Mutable state tracked during bounded DFS (restored on backtrack)
-    used_src_bins: set[str] = set()
+    # Mutable state tracked during bounded DFS (restored on backtrack). Seeding this with
+    # excluded_bins means those bins are never offered as a move source in this search.
+    used_src_bins: set[str] = set(excluded_bins or ())
 
     def candidate_sources_for(target_bin: Mapping[str, Any], depth: int) -> list[tuple[float, dict[str, Any]]]:
         """Generate ordered, rule-compliant candidate source bins to fill target_bin."""
