@@ -86,7 +86,7 @@ def main() -> None:
             | bins_df["sku_id"].str.lower().str.contains(q, regex=False)
             | bins_df["description"].str.lower().str.contains(q, regex=False)
         ]
-    st.dataframe(view_df, use_container_width=True, hide_index=True, height=400)
+    st.dataframe(view_df, width="stretch", hide_index=True, height=400)
     st.caption(f"Showing all {len(view_df)} occupied, unblocked bins -- scroll within the table above.")
 
     st.divider()
@@ -137,7 +137,7 @@ def main() -> None:
     if sales_df.empty:
         st.caption("No sales recorded yet.")
     else:
-        st.dataframe(sales_df, use_container_width=True, hide_index=True)
+        st.dataframe(sales_df, width="stretch", hide_index=True)
 
 
 if __name__ == "__main__":

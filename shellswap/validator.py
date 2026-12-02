@@ -5,11 +5,12 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Sequence
 
+from shellswap.rules_config import DEFAULT_RULE_CONFIG, RuleConfig
 from shellswap.warehouse_gen import SIZE_RANK
 
-URGENT_EXPIRY_DAYS = 14
-PERISHABLE_HIGH_RACK_EXPIRY_DAYS = 30
-MAX_CHAIN_DEPTH = 5
+URGENT_EXPIRY_DAYS = DEFAULT_RULE_CONFIG.urgent_expiry_days
+PERISHABLE_HIGH_RACK_EXPIRY_DAYS = DEFAULT_RULE_CONFIG.perishable_high_rack_expiry_days
+MAX_CHAIN_DEPTH = DEFAULT_RULE_CONFIG.max_chain_depth
 
 
 @dataclass(frozen=True)
@@ -45,6 +46,7 @@ def validate_single_move(
     *,
     allow_dest_statuses: tuple[str, ...] = ("empty", "held"),
     blocked_aisles: set[int] | None = None,
+    rule_config: RuleConfig | None = None,
 ) -> ValidationResult:
     """Run all hard safety rules on a candidate move (src_bin -> dest_bin).
 
@@ -61,6 +63,7 @@ def validate_single_move(
     violations: list[str] = []
     warnings: list[str] = []
     blocked_aisles = blocked_aisles or set()
+    cfg = rule_config or DEFAULT_RULE_CONFIG
 
     if src_bin["bin_id"] == dest_bin["bin_id"]:
         violations.append(f"SELF_MOVE: Source and destination are identical ({src_bin['bin_id']}).")
@@ -101,7 +104,7 @@ def validate_single_move(
             f"WEIGHT_EXCEEDED: {sku['sku_id']} ({sku_weight:.1f} kg) exceeds "
             f"{dest_bin['bin_id']} limit ({max_weight:.1f} kg)."
         )
-    elif sku_weight > 0.92 * max_weight:
+    elif sku_weight > cfg.near_weight_limit_ratio * max_weight:
         warnings.append(
             f"NEAR_WEIGHT_LIMIT: {sku['sku_id']} ({sku_weight:.1f} kg) is >92% of "
             f"{dest_bin['bin_id']} capacity ({max_weight:.1f} kg)."
@@ -121,17 +124,17 @@ def validate_single_move(
     expiry_days = sku.get("expiry_days")
     if is_perishable and expiry_days is not None and not _is_nan(expiry_days):
         exp_int = int(expiry_days)
-        if exp_int <= URGENT_EXPIRY_DAYS and float(dest_bin["distance_m"]) > float(src_bin["distance_m"]):
+        if exp_int <= cfg.urgent_expiry_days and float(dest_bin["distance_m"]) > float(src_bin["distance_m"]):
             violations.append(
                 f"EXPIRY_ORDER_VIOLATION: Urgent perishable {sku['sku_id']} ({exp_int}d left) "
                 f"cannot be demoted farther from dispatch ({src_bin['distance_m']}m -> {dest_bin['distance_m']}m)."
             )
-        if exp_int <= PERISHABLE_HIGH_RACK_EXPIRY_DAYS and int(dest_bin["level"]) >= 4:
+        if exp_int <= cfg.perishable_high_rack_expiry_days and int(dest_bin["level"]) >= 4:
             violations.append(
                 f"EXPIRY_HIGH_RACK: Short-expiry {sku['sku_id']} ({exp_int}d left) "
                 f"cannot be placed on top rack level {dest_bin['level']} ({dest_bin['bin_id']})."
             )
-        elif exp_int <= PERISHABLE_HIGH_RACK_EXPIRY_DAYS:
+        elif exp_int <= cfg.perishable_high_rack_expiry_days:
             warnings.append(
                 f"PERISHABLE_PRIORITY: {sku['sku_id']} expires in {exp_int} days (FEFO tracked)."
             )
@@ -152,6 +155,7 @@ def validate_chain(
     min_moves: int = 2,
     max_moves: int = MAX_CHAIN_DEPTH,
     blocked_aisles: set[int] | None = None,
+    rule_config: RuleConfig | None = None,
 ) -> ValidationResult:
     """Validate an entire vacancy chain sequentially against simulated bin state transitions."""
     if not moves:
@@ -210,6 +214,7 @@ def validate_chain(
             src_bin=src,
             dest_bin=dst,
             blocked_aisles=blocked_aisles,
+            rule_config=rule_config,
         )
         all_violations.extend(res.violations)
         all_warnings.extend(res.warnings)

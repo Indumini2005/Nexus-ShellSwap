@@ -10,6 +10,7 @@ import pandas as pd
 
 DEFAULT_DB_PATH = Path(__file__).resolve().parent.parent / "data" / "shellswap.db"
 DEFAULT_MIRROR_DIR = Path(__file__).resolve().parent.parent / "data" / "processed" / "mirror"
+TAB5_DB_PATH = Path(__file__).resolve().parent.parent / "data" / "shellswap_tab5.db"
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS skus (

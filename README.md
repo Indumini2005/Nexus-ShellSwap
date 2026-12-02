@@ -50,17 +50,15 @@ This is deliberately **two separate Streamlit processes**, not one script simula
 
 1. **Shift Planner Desk** — manual vacancy trigger (dropdown or exact `bin_id`), the proposed chain, Approve/Reject/Suggest-Another gate, and:
    - **🔔 Externally-triggered vacancy banner** — any bin held by something other than this dashboard (chiefly `pos_app.py`) shows up here with a one-click **Check for New Vacancies** action.
+   - Selecting an already-*occupied* bin disables **Hold & Propose Chain** (which simulates a dispatch/sale and would discard that bin's item) and shows an in-app reminder that **↪ Relocate Item to Another Bin** is the only action available for it.
+   - **↪ Relocate Item to Another Bin** — for an already-*occupied* bin: instead of simulating a dispatch/sale and discarding that bin's item, ShellSwap treats it as if it were already vacant and runs the ordinary profitable, rule-checked chain search on it (same economics, same `k ≤ 5` bound, same validator, as any other vacancy) to find a backfill — then guarantees the bin's *original* item a landing spot of its own, preferably the backfill chain's own emptied hinge bin so nothing extra sits idle, falling back to the nearest other valid empty bin if that hinge isn't a fit (or if no profitable backfill chain exists at all, in which case the item simply moves to the nearest valid empty bin). If the item truly has nowhere valid to go, no proposal is offered at all, rather than one that would discard it. A known fast-mover SKU's destination is flagged with an advisory "demotion" warning if it ends up farther from dispatch than where it started — the planner still decides whether to approve.
    - **📊 Why this chain?** — on-demand preview of the next-best alternative chain(s), computed by re-running the solver with the current chain's source bins excluded.
    - **🗺️ Chain floorplan** — small aisle/rack scatter plot showing exactly which bins the proposed chain touches and in which direction.
    - **🔍 Bin / SKU Glance** — search any `bin_id` or `sku_id` to see its live state (read straight from SQLite) plus every past Approve/Reject decision that ever touched it, however many approvals ago.
 2. **30-Day KPI Replay** — ShellSwap vs. no-ShellSwap control on identical seeded data; Zone A fast-mover share, pick-travel reduction, planner effort, rule violations; model-vs-baseline comparison table; CSV export of the daily series; and a **second-seed overlay** to check the trend isn't a single-seed artifact.
 3. **Reviewer Scenarios** — 4 runnable, repeatable scenarios (see below), each on an isolated DB clone.
 4. **Floorplan & Audit Log** — zone occupancy summary, a **fast-mover slotting heatmap** (aisle × level, colored by % of occupied bins holding a top-20%-velocity SKU; dark grey = no occupied bins in that cell, not "0% fast-mover"), the full `audit_log`, and a **jump-to-glance** control that renders a chosen audit entry's bin inline (live state + history) without needing to switch tabs.
-5. **Live Shift Playback** — 5 scripted, multi-step "shift" scenarios that trigger vacancies automatically at pre-set steps, on the **same shared warehouse** as Tab 1. Starting a scenario resets the shared DB to its seeded Day-0 state first — see *Why Tab 5 resets the warehouse* below.
-
-### Why Tab 5 resets the warehouse on start
-
-Tab 5's scenarios run on the same shared database as Tab 1 and Tab 4 (`shellswap/day_scenarios.py`) so every Approve/Reject made while stepping through a scenario shows up immediately in Tab 1's KPI strip and Tab 4's audit log — real integration, not a sandboxed demo. To stay repeatable, each step picks a vacancy deterministically ("the lowest occupied `bin_id` in zone X"), which only produces the same walkthrough every run if the warehouse starts from the same known Day-0 baseline (Assumption A2: ~55% Zone A fast-mover share). So clicking **Start/Restart** resets the shared DB first, which also clears any in-progress manual vacancy on Tab 1 — a conscious trade-off (reproducible, shared-state demonstration) over preserving unrelated in-progress work, surfaced with an in-app warning before it happens.
+5. **Live Shift Playback** — 5 scripted, multi-step "shift" scenarios that trigger vacancies automatically at pre-set steps, on **its own isolated warehouse** (`data/shellswap_tab5.db`), separate from the shared `data/shellswap.db` that Tabs 1–4 and the POS app use. Starting or stepping through a scenario here never resets or disturbs that shared state.
 
 ---
 
@@ -69,6 +67,7 @@ Tab 5's scenarios run on the same shared database as Tab 1 and Tab 4 (`shellswap
 - **Real Demand & Seasonality**: Daily SKU pick counts and the pre-Christmas surge come from **Online Retail II** (Chen, 2012, UCI Machine Learning Repository, CC BY 4.0).
 - **Synthetic Warehouse Attributes**: Floorplan geometry (5,000 bins, 500-bin Zone A), Day-0 slotting drift (~55% Zone A fast-mover share), pallet weights, temperature zones, size classes, and expiry days are deterministically generated from a seed (`seed=42`).
 - **Sales/POS data** (`sales_log`, written by `pos_app.py`) is synthetic demo activity, not drawn from the Online Retail II dataset — it exists only to demonstrate the external-trigger pathway.
+- **Forecaster benchmark, stated plainly**: the `GradientBoostingRegressor` does **not** beat the 14-day moving-average baseline on raw forecast error (MAE `0.2497` vs. `0.2445` — the simpler baseline is actually more accurate per-SKU). Its edge is narrower and different in kind: catching more of the genuinely fast-moving top-800 SKUs (recall `82.6%` vs. `81.5%`), which is what the solver actually needs to rank candidates for re-slotting. `data/processed/model_comparison.json` (`gbr_beats_ma_mae: false`) records this as-is — we report both numbers rather than only the one that favors the model.
 
 ---
 
@@ -85,11 +84,17 @@ shellswap/
   data_loader.py             Downloads & preprocesses Online Retail II (Chen, 2012, CC BY 4.0)
   warehouse_gen.py           Seeded synthetic warehouse generator (bins, SKUs, Day-0 drift)
   db.py                      SQLite schema (skus, bins, pick_history, audit_log, sales_log,
-                              sim_meta) + CSV mirror export/import
+                              sim_meta) + CSV mirror export/import; DEFAULT_DB_PATH (shared)
+                              and TAB5_DB_PATH (Tab 5's isolated playback warehouse)
+  rules_config.py             Planner-tunable safety-rule thresholds (RuleConfig), persisted
+                              in sim_meta -- defaults match the original hard-coded values
   forecaster.py               Fast-mover demand model (GBR vs. moving-average baseline)
-  solver.py                  Deterministic bounded vacancy-chain solver (k <= 5)
+  solver.py                  Deterministic bounded vacancy-chain solver (k <= 5); also
+                              solve_relocation_chain / find_relocation_target for
+                              Tab 1's "Relocate Item to Another Bin" action
   validator.py                Deterministic safety rule validator (zero ML)
   gate.py                    Human-approval gate: hold / release / approve / reject,
+                              approve_relocation_chain / reject_relocation_chain,
                               with live-state re-verification at commit time
   simulation.py               30-day ShellSwap-vs-control replay simulation
   scenarios.py                4 repeatable reviewer scenarios (Tab 3), each on a DB clone
@@ -100,7 +105,8 @@ scripts/
                                optionally launches the dashboard
 
 tests/                       pytest suite covering the forecaster, validator, solver, gate,
-                              warehouse generator, replay, and all 4 reviewer scenarios
+                              warehouse generator, replay, all 4 reviewer scenarios,
+                              rule-config thresholds, and both relocation flows
 
 data/
   raw/                        Downloaded Online Retail II source data
