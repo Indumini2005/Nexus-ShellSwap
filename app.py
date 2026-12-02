@@ -7,12 +7,14 @@ import os
 from datetime import datetime
 from pathlib import Path
 
+import altair as alt
+import numpy as np
 import pandas as pd
 import streamlit as st
 
 from shellswap.data_loader import DEFAULT_PROCESSED_DIR
 from shellswap.day_scenarios import SCENARIOS, pick_deterministic_vacancy_bin
-from shellswap.db import DEFAULT_DB_PATH, DEFAULT_MIRROR_DIR, get_connection
+from shellswap.db import DEFAULT_DB_PATH, DEFAULT_MIRROR_DIR, get_connection, init_schema
 from shellswap.forecaster import FastMoverForecaster, build_standing_candidate_queue
 from shellswap.gate import (
     StaleStateError,
@@ -26,6 +28,7 @@ from shellswap.scenarios import (
     run_scenario_1_seasonal_surge,
     run_scenario_2_constraint_safety,
     run_scenario_3_human_gate,
+    run_scenario_4_no_chain_needed,
 )
 from shellswap.simulation import run_30_day_replay
 from shellswap.solver import ProposedChain, solve_vacancy_chain
@@ -59,6 +62,14 @@ def ensure_db_ready(db_path: Path, seed: int = 42) -> None:
     if not db_path.exists():
         with st.spinner("Initializing seeded 5,000-bin warehouse from Online Retail II..."):
             initialize_warehouse_db(db_path=db_path, seed=seed)
+    else:
+        # Idempotent: adds any tables introduced since this DB file was created (e.g.
+        # sales_log for the POS/Inventory demo app) without touching existing data.
+        conn = get_connection(db_path)
+        try:
+            init_schema(conn, reset=False)
+        finally:
+            conn.close()
 
 
 def _fetch_bin_rows(db_path: Path, bin_ids: list[str]) -> list[dict]:
@@ -82,6 +93,239 @@ def _db_file_stamp(db_path: Path) -> str:
     """The SQLite file's own last-modified time, read fresh from disk every call."""
     mtime = os.path.getmtime(db_path)
     return datetime.fromtimestamp(mtime).strftime("%H:%M:%S.%f")[:-3]
+
+
+def _search_bin_or_sku_history(audit_df: pd.DataFrame, query: str) -> pd.DataFrame:
+    """Filters the full audit log to rows whose chain actually touched `query`
+    (a bin_id or sku_id), parsing each row's `chain_json` rather than relying on
+    a brittle SQL LIKE pattern -- so a swap committed 5+ approvals ago still shows up."""
+    if audit_df.empty or not query:
+        return audit_df.iloc[0:0]
+    keep_idx = []
+    for idx, row in audit_df.iterrows():
+        try:
+            moves = json.loads(row["chain_json"])
+        except (TypeError, ValueError):
+            moves = []
+        touched_bins = {row["vacancy_bin_id"]} | {m.get("from_bin") for m in moves} | {m.get("to_bin") for m in moves}
+        touched_skus = {m.get("sku_id") for m in moves}
+        if query in touched_bins or query in touched_skus:
+            keep_idx.append(idx)
+    return audit_df.loc[keep_idx]
+
+
+def _render_glance_result(db_path: Path, q: str) -> None:
+    """Looks up `q` (a bin_id or sku_id) live in SQLite and renders its current state plus
+    every past Approve/Reject decision that ever touched it. Shared by Tab 1's search box
+    and Tab 4's inline "jump" result so both show the identical, live-read proof."""
+    conn = get_connection(db_path)
+    try:
+        bin_row = conn.execute("SELECT * FROM bins WHERE bin_id = ?", (q,)).fetchone()
+        sku_info = conn.execute("SELECT * FROM skus WHERE sku_id = ?", (q,)).fetchone()
+        sku_bin_rows = (
+            conn.execute("SELECT * FROM bins WHERE sku_id = ?", (q,)).fetchall()
+            if sku_info is not None
+            else []
+        )
+        audit_df = pd.read_sql_query("SELECT * FROM audit_log ORDER BY id DESC", conn)
+    finally:
+        conn.close()
+
+    if bin_row is not None:
+        st.markdown(f"**Bin `{q}` -- live state right now**")
+        st.dataframe(pd.DataFrame([dict(bin_row)]), use_container_width=True, hide_index=True)
+    elif sku_info is not None:
+        st.markdown(f"**SKU `{q}` -- {sku_info['description']} -- currently assigned to:**")
+        if sku_bin_rows:
+            st.dataframe(pd.DataFrame([dict(r) for r in sku_bin_rows]), use_container_width=True, hide_index=True)
+        else:
+            st.caption("Not currently assigned to any bin.")
+    else:
+        st.warning(f"No bin or SKU with id `{q}` exists in this warehouse.")
+        return
+
+    hist_df = _search_bin_or_sku_history(audit_df, q)
+    st.markdown(f"**Move history touching `{q}`** -- {len(hist_df)} decision(s)")
+    if hist_df.empty:
+        st.caption("No Approve/Reject decision has ever touched this bin or SKU.")
+    else:
+        st.dataframe(
+            hist_df[["id", "timestamp", "action", "approver", "vacancy_bin_id", "net_delta_d_m", "notes"]],
+            use_container_width=True,
+            hide_index=True,
+        )
+
+
+def _render_bin_sku_glance(db_path: Path) -> None:
+    """Live search box: type a bin_id or sku_id and see its CURRENT row read straight from
+    SQLite plus every past Approve/Reject decision that ever touched it -- so a swap
+    committed several approvals ago is still visible here, not just in the last proof panel."""
+    with st.expander("🔍 Bin / SKU Glance -- live state + full move history", expanded=False):
+        st.caption(
+            "Type an exact `bin_id` (e.g. A-01-01-1) or `sku_id` to see what's there right "
+            "now, read live from `bins`, plus every Approve/Reject in `audit_log` whose chain "
+            "ever moved it -- including decisions made several approvals ago."
+        )
+        if "glance_query" not in st.session_state:
+            st.session_state["glance_query"] = ""
+        query = st.text_input(
+            "Search bin_id or sku_id",
+            key="glance_query",
+            placeholder="e.g. A-02-10-3 or a sku_id from Tab 1's queue",
+        )
+        q = query.strip()
+        if not q:
+            return
+        _render_glance_result(db_path, q)
+
+
+def _render_alternatives_considered(
+    db_path: Path,
+    active_vac: str,
+    active_chain: "ProposedChain",
+    predicted_picks: dict[str, float],
+    move_cost_m: float,
+    blocked_aisles: set[int],
+) -> None:
+    """On-demand, read-only preview of the next-best chain(s) the solver would propose if
+    the current chain's source bins weren't available -- the same mechanism that powers
+    'Suggest Another Set of Moves', just computed for display without touching any state."""
+    with st.expander("📊 Why this chain? (next-best alternatives considered)", expanded=False):
+        st.caption(
+            "Re-runs the identical bounded solver with this chain's source bins excluded, "
+            "up to 2 levels deep, so you can see how much net benefit each runner-up gives "
+            "up -- without changing anything. This does not enumerate every branch the DFS "
+            "pruned; it shows what the solver would pick next if forced away from this one."
+        )
+        conn = get_connection(db_path)
+        try:
+            bins_by_id, skus_by_id = load_state_dicts(conn)
+        finally:
+            conn.close()
+
+        rows = []
+        excluded = {m.from_bin for m in active_chain.moves}
+        for rank in range(2, 4):
+            alt_chain = solve_vacancy_chain(
+                active_vac,
+                bins_by_id=bins_by_id,
+                skus_by_id=skus_by_id,
+                predicted_picks=predicted_picks,
+                move_cost_per_move_m=move_cost_m,
+                blocked_aisles=blocked_aisles,
+                excluded_bins=excluded,
+            )
+            if alt_chain is None:
+                break
+            rows.append(
+                {
+                    "Rank": f"#{rank}",
+                    "Moves": len(alt_chain.moves),
+                    "Net Travel Saved (m/day)": alt_chain.net_delta_d_m,
+                    "Net Objective (m/day)": alt_chain.net_objective_m,
+                    "Gap vs. Proposed Chain": round(active_chain.net_objective_m - alt_chain.net_objective_m, 2),
+                }
+            )
+            excluded = excluded | {m.from_bin for m in alt_chain.moves}
+
+        if not rows:
+            st.caption(
+                "No distinct alternative chain exists once this chain's source bins are "
+                "excluded -- the proposed chain is the only net-positive option available."
+            )
+        else:
+            st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+
+
+def _render_chain_floorplan(db_path: Path, active_vac: str, active_chain: "ProposedChain") -> None:
+    """Small aisle/rack scatter showing exactly which bins the proposed chain touches,
+    colored by role and connected by the move direction -- so the chain in the table above
+    has a spatial picture, not just text."""
+    with st.expander("🗺️ Chain floorplan (aisle vs. rack)", expanded=False):
+        affected_ids = sorted(
+            {active_vac} | {m.from_bin for m in active_chain.moves} | {m.to_bin for m in active_chain.moves}
+        )
+        conn = get_connection(db_path)
+        try:
+            placeholders = ",".join("?" for _ in affected_ids)
+            rows = conn.execute(
+                f"SELECT bin_id, zone, aisle, rack, level FROM bins WHERE bin_id IN ({placeholders})",
+                affected_ids,
+            ).fetchall()
+        finally:
+            conn.close()
+        bin_pos = {r["bin_id"]: dict(r) for r in rows}
+
+        zone_bands = pd.DataFrame(
+            [
+                {"zone": "A", "aisle_start": 0.5, "aisle_end": 5.5},
+                {"zone": "B", "aisle_start": 5.5, "aisle_end": 15.5},
+                {"zone": "C", "aisle_start": 15.5, "aisle_end": 30.5},
+                {"zone": "D", "aisle_start": 30.5, "aisle_end": 50.5},
+            ]
+        )
+        band_chart = (
+            alt.Chart(zone_bands)
+            .mark_rect(opacity=0.12)
+            .encode(
+                x=alt.X("aisle_start:Q", title="Aisle (closer to dispatch -> farther)", scale=alt.Scale(domain=[0, 51])),
+                x2="aisle_end:Q",
+                y=alt.value(0),
+                y2=alt.value(260),
+                color=alt.Color("zone:N", legend=alt.Legend(title="Zone")),
+            )
+        )
+
+        dest_ids = {m.to_bin for m in active_chain.moves}
+        point_rows = [
+            {
+                "bin_id": bid,
+                "aisle": p["aisle"],
+                "rack": p["rack"],
+                "zone": p["zone"],
+                "role": "Vacancy" if bid == active_vac else ("Destination" if bid in dest_ids else "Source"),
+            }
+            for bid, p in bin_pos.items()
+        ]
+        points_df = pd.DataFrame(point_rows)
+        points_chart = (
+            alt.Chart(points_df)
+            .mark_circle(size=200)
+            .encode(
+                x=alt.X("aisle:Q", scale=alt.Scale(domain=[0, 51])),
+                y=alt.Y("rack:Q", title="Rack", scale=alt.Scale(domain=[0, 26])),
+                color=alt.Color(
+                    "role:N",
+                    scale=alt.Scale(
+                        domain=["Vacancy", "Source", "Destination"],
+                        range=["#888888", "#e45756", "#54a24b"],
+                    ),
+                ),
+                tooltip=["bin_id", "zone", "role", "aisle", "rack"],
+            )
+        )
+        text_chart = points_chart.mark_text(dy=-14, fontSize=10).encode(text="bin_id:N")
+
+        move_rows = []
+        for m in active_chain.moves:
+            pf, pt = bin_pos.get(m.from_bin), bin_pos.get(m.to_bin)
+            if pf and pt:
+                move_rows.append(
+                    {"step": m.step, "x": pf["aisle"], "y": pf["rack"], "x2": pt["aisle"], "y2": pt["rack"]}
+                )
+        layers = [band_chart]
+        if move_rows:
+            arrow_chart = (
+                alt.Chart(pd.DataFrame(move_rows))
+                .mark_rule(strokeWidth=2, color="#4c78a8")
+                .encode(x="x:Q", y="y:Q", x2="x2:Q", y2="y2:Q")
+            )
+            layers.append(arrow_chart)
+        layers += [points_chart, text_chart]
+
+        chart = alt.layer(*layers).properties(height=260)
+        st.altair_chart(chart, use_container_width=True)
+        st.caption("Grey = the vacancy that triggered this chain · Red = bins losing their SKU · Green = bins receiving a SKU.")
 
 
 def _render_db_proof_panel(key_prefix: str = "") -> None:
@@ -184,6 +428,9 @@ def _render_vacancy_review(
     if active_chain.validation.warnings:
         st.warning("Advisory Warnings: " + " | ".join(active_chain.validation.warnings))
 
+    _render_alternatives_considered(db_path, active_vac, active_chain, predicted_picks, move_cost_m, blocked_aisles)
+    _render_chain_floorplan(db_path, active_vac, active_chain)
+
     approver_name = st.text_input("Planner Name / ID", value="Shift Planner", key=k("approver_name_input"))
     gate_c1, gate_c2, gate_c3 = st.columns(3)
     with gate_c1:
@@ -210,6 +457,7 @@ def _render_vacancy_review(
                 }
                 st.session_state.pop(k("active_chain"), None)
                 st.session_state.pop(k("active_vacancy"), None)
+                st.session_state.pop(k("external_trigger"), None)
                 st.session_state[k("last_decision")] = ("APPROVE", audit_id, active_vac, len(active_chain.moves))
                 st.success(f"Chain committed atomically! Audit Log ID #{audit_id} recorded.")
             except StaleStateError as exc:
@@ -241,6 +489,7 @@ def _render_vacancy_review(
                 }
                 st.session_state.pop(k("active_chain"), None)
                 st.session_state.pop(k("active_vacancy"), None)
+                st.session_state.pop(k("external_trigger"), None)
                 st.session_state[k("last_decision")] = ("REJECT", audit_id, active_vac, len(active_chain.moves))
                 st.info(f"Rejected. Database bin assignments unchanged (Audit Log ID #{audit_id}).")
             finally:
@@ -302,6 +551,14 @@ def _render_vacancy_review(
 
 def main() -> None:
     ensure_db_ready(DEFAULT_DB_PATH, seed=42)
+
+    # Tab 4's "Open This Bin in Tab 1 Glance" button can't write directly into
+    # st.session_state["glance_query"] once Tab 1 has already instantiated that
+    # text_input widget this run -- Streamlit forbids mutating a widget's key after
+    # it's been created. So it stages the value here, and we apply it before Tab 1
+    # renders (i.e. before the widget exists yet in this script run).
+    if "glance_query_pending" in st.session_state:
+        st.session_state["glance_query"] = st.session_state.pop("glance_query_pending")
 
     st.title("🐚 ShellSwap — Vacancy-Chain Re-slotting Agent")
     st.caption(
@@ -385,6 +642,63 @@ def main() -> None:
 
         queue_df = build_standing_candidate_queue(bins_df, predicted_picks, top_n=15)
 
+        # Bins flagged 'held' by something other than this dashboard's own manual trigger
+        # or Tab 5's scripted playback -- chiefly the POS/Inventory demo app (pos_app.py)
+        # writing into this same shared database. A real planner would be notified by
+        # their WMS; here, this banner stands in for that notification.
+        tracked_vacancies = {
+            st.session_state.get("active_vacancy"),
+            st.session_state.get("scn_active_vacancy"),
+        }
+        external_held_df = bins_df[
+            (bins_df["status"] == "held") & (~bins_df["bin_id"].isin(tracked_vacancies))
+        ]
+        if not external_held_df.empty:
+            st.warning(
+                f"🔔 {len(external_held_df)} bin(s) emptied outside this dashboard "
+                "(e.g. by the Inventory/POS demo app) and are waiting to be picked up.",
+                icon="🔔",
+            )
+            ext_c1, ext_c2 = st.columns([3, 1])
+            with ext_c1:
+                external_pick = st.selectbox(
+                    "Externally-triggered vacancy",
+                    options=external_held_df["bin_id"].tolist(),
+                    key="external_vac_pick",
+                )
+            with ext_c2:
+                st.write("")
+                st.write("")
+                if st.button("📥 Check for New Vacancies", type="primary", use_container_width=True):
+                    conn = get_connection(DEFAULT_DB_PATH)
+                    try:
+                        bins_by_id, skus_by_id = load_state_dicts(conn)
+                        ext_chain = solve_vacancy_chain(
+                            external_pick,
+                            bins_by_id=bins_by_id,
+                            skus_by_id=skus_by_id,
+                            predicted_picks=predicted_picks,
+                            move_cost_per_move_m=float(move_cost_m),
+                            blocked_aisles=blocked_aisles,
+                        )
+                        st.session_state["active_vacancy"] = external_pick
+                        st.session_state["active_chain"] = ext_chain
+                        st.session_state.pop("db_proof", None)
+                        st.session_state["excluded_bins"] = set()
+                        st.session_state["alt_count"] = 1
+                        st.session_state["external_trigger"] = True
+                        if ext_chain is not None:
+                            affected = sorted(
+                                {external_pick} | {m.to_bin for m in ext_chain.moves} | {m.from_bin for m in ext_chain.moves}
+                            )
+                            st.session_state["pending_proof_bin_ids"] = affected
+                            st.session_state["pending_proof_before"] = _fetch_bin_rows(DEFAULT_DB_PATH, affected)
+                            st.session_state["pending_proof_stamp_before"] = _db_file_stamp(DEFAULT_DB_PATH)
+                    finally:
+                        conn.close()
+                    st.rerun()
+            st.divider()
+
         left_col, right_col = st.columns([1.1, 1.9])
         with left_col:
             st.markdown("**Trigger a Bin Vacancy**")
@@ -464,6 +778,7 @@ def main() -> None:
                         st.session_state.pop("db_proof", None)
                         st.session_state["excluded_bins"] = set()
                         st.session_state["alt_count"] = 1
+                        st.session_state.pop("external_trigger", None)
                         if chain is not None:
                             affected = sorted(
                                 {selected_bin} | {m.to_bin for m in chain.moves} | {m.from_bin for m in chain.moves}
@@ -481,6 +796,7 @@ def main() -> None:
                     st.session_state.pop("active_chain", None)
                     st.session_state.pop("excluded_bins", None)
                     st.session_state.pop("alt_count", None)
+                    st.session_state.pop("external_trigger", None)
                     if prev_vac:
                         conn = get_connection(DEFAULT_DB_PATH)
                         try:
@@ -504,6 +820,8 @@ def main() -> None:
                 st.info("Select a bin on the left and click **Hold & Propose Chain** to generate a rule-checked vacancy chain.")
 
             if manual_pending:
+                if st.session_state.get("external_trigger"):
+                    st.markdown("#### 🔔 Externally-Triggered Vacancy (from the Inventory/POS app)")
                 _render_vacancy_review(
                     DEFAULT_DB_PATH,
                     skus_df,
@@ -540,6 +858,9 @@ def main() -> None:
                 st.divider()
                 _render_db_proof_panel(key_prefix="")
                 _render_db_proof_panel(key_prefix="scn")
+
+        st.divider()
+        _render_bin_sku_glance(DEFAULT_DB_PATH)
 
     # ------------------------------------------------------------------
     # TAB 2: 30-DAY KPI REPLAY
@@ -642,21 +963,74 @@ def main() -> None:
                 hide_index=True,
             )
 
+            st.download_button(
+                "⬇️ Download Daily KPI Series (CSV)",
+                data=series_df.to_csv(index=False).encode("utf-8"),
+                file_name=f"shellswap_30day_kpi_series_seed{report_dict['seed']}.csv",
+                mime="text/csv",
+                help="The exact daily_series rows behind the two charts above -- drop straight into the pitch deck.",
+            )
+
+            st.divider()
+            st.markdown("**Robustness Check: Overlay a Second Random Seed**")
+            st.caption(
+                "Runs the identical 30-day replay logic with a different RNG seed (different "
+                "daily vacancy sampling) so the KPI trend above can be checked against a second, "
+                "independent run rather than trusting a single seed. This run is computed live "
+                "and is not cached to disk."
+            )
+            alt_seed = st.number_input(
+                "Alternate seed", min_value=1, max_value=9999, value=int(seed) + 1, step=1, key="alt_seed"
+            )
+            if st.button("Run Overlay With Alternate Seed"):
+                with st.spinner(f"Running 30-day replay with seed {int(alt_seed)}..."):
+                    conn = get_connection(DEFAULT_DB_PATH)
+                    try:
+                        alt_rep = run_30_day_replay(
+                            conn, seed=int(alt_seed), move_cost_per_move_m=float(move_cost_m)
+                        )
+                        st.session_state["alt_replay_report"] = alt_rep.to_dict()
+                    finally:
+                        conn.close()
+                st.success(f"Overlay run complete for seed {int(alt_seed)}.")
+
+            alt_report = st.session_state.get("alt_replay_report")
+            if alt_report:
+                alt_series_df = pd.DataFrame(alt_report["daily_series"])
+                overlay_df = (
+                    series_df.set_index("day_idx")[["shellswap_zone_a_fast_pct"]]
+                    .rename(columns={"shellswap_zone_a_fast_pct": f"ShellSwap (seed {report_dict['seed']})"})
+                    .join(
+                        alt_series_df.set_index("day_idx")[["shellswap_zone_a_fast_pct"]].rename(
+                            columns={"shellswap_zone_a_fast_pct": f"ShellSwap (seed {alt_report['seed']})"}
+                        ),
+                        how="outer",
+                    )
+                )
+                st.markdown("**Zone A Fast-Mover Share -- Two Seeds Overlaid**")
+                st.line_chart(overlay_df)
+                st.caption(
+                    f"Day-30 result: seed {report_dict['seed']} -> "
+                    f"{report_dict['zone_a_fast_day30_shellswap_pct']}% · "
+                    f"seed {alt_report['seed']} -> {alt_report['zone_a_fast_day30_shellswap_pct']}%"
+                )
+
     # ------------------------------------------------------------------
-    # TAB 3: 3 REVIEWER SCENARIOS
+    # TAB 3: 4 REVIEWER SCENARIOS
     # ------------------------------------------------------------------
     with tab3:
         st.subheader("Repeatable Competition Scenarios (Proposal Section 06)")
-        if st.button("Run All 3 Reviewer Scenarios", type="primary"):
-            with st.spinner("Running Scenarios 1, 2, and 3 on isolated DB clones..."):
+        if st.button("Run All 4 Reviewer Scenarios", type="primary"):
+            with st.spinner("Running Scenarios 1-4 on isolated DB clones..."):
                 s1 = run_scenario_1_seasonal_surge(DEFAULT_DB_PATH)
                 s2 = run_scenario_2_constraint_safety(DEFAULT_DB_PATH)
                 s3 = run_scenario_3_human_gate(DEFAULT_DB_PATH)
-                st.session_state["scenario_results"] = (s1, s2, s3)
+                s4 = run_scenario_4_no_chain_needed(DEFAULT_DB_PATH)
+                st.session_state["scenario_results"] = (s1, s2, s3, s4)
 
         res_tuple = st.session_state.get("scenario_results")
-        if res_tuple:
-            s1, s2, s3 = res_tuple
+        if res_tuple and len(res_tuple) == 4:
+            s1, s2, s3, s4 = res_tuple
             with st.expander(f"✅ {s1['scenario']} — {s1['chain_length']} moves, {s1['net_delta_d_m']:+.1f} m/day saved", expanded=True):
                 st.write(s1["plain_summary"])
                 st.dataframe(pd.DataFrame(s1["moves"]), use_container_width=True, hide_index=True)
@@ -674,8 +1048,19 @@ def main() -> None:
                     f"DB updated after Approve: `{s3['db_updated_after_approve']}`"
                 )
                 st.dataframe(pd.DataFrame(s3["audit_entries"]), use_container_width=True, hide_index=True)
+
+            with st.expander(
+                f"✅ {s4['scenario']} — correctly declined at a {s4['move_cost_per_move_m']:,.0f} m/day move cost",
+                expanded=True,
+            ):
+                st.write(s4["plain_summary"])
+                st.caption(
+                    "This scenario proves 'No Chain' is a deliberate, tested solver output -- not "
+                    "a missing feature -- for the case where no cascade's travel saving clears the "
+                    "move-effort cost (Assumption A5)."
+                )
         else:
-            st.info("Click **Run All 3 Reviewer Scenarios** to verify Seasonal Surge, Constraint Safety, and Human Gate end-to-end.")
+            st.info("Click **Run All 4 Reviewer Scenarios** to verify Seasonal Surge, Constraint Safety, Human Gate, and No-Chain-Needed end-to-end.")
 
     # ------------------------------------------------------------------
     # TAB 4: FLOORPLAN & AUDIT LOG
@@ -704,11 +1089,96 @@ def main() -> None:
             conn.close()
 
         st.dataframe(zone_df, use_container_width=True, hide_index=True)
+
+        st.markdown("**Fast-Mover Slotting Heatmap (Aisle × Level)**")
+        st.caption(
+            "Green = that aisle/level mostly holds top-20% velocity SKUs (well-slotted); "
+            "red = mostly slower movers (slotting drift). Zone bands: A = aisles 1-5, "
+            "B = 6-15, C = 16-30, D = 31-50 -- so this is the same Zone A fast-mover share "
+            "KPI from the top strip, broken out spatially instead of as one number."
+        )
+        conn = get_connection(DEFAULT_DB_PATH)
+        try:
+            fast_rows = conn.execute(
+                """
+                SELECT sku_id FROM pick_history WHERE day_idx < 90
+                GROUP BY sku_id ORDER BY SUM(picks) DESC, sku_id ASC LIMIT 800
+                """
+            ).fetchall()
+            fast_set = {r[0] for r in fast_rows}
+            bins_full = pd.read_sql_query(
+                "SELECT bin_id, zone, aisle, level, status, sku_id FROM bins", conn
+            )
+        finally:
+            conn.close()
+        bins_full["is_fast"] = bins_full["sku_id"].isin(fast_set)
+        heat_agg = (
+            bins_full.groupby(["aisle", "level"])
+            .agg(
+                zone=("zone", "first"),
+                occupied=("status", lambda s: int((s == "occupied").sum())),
+                fast=("is_fast", "sum"),
+                total=("bin_id", "count"),
+            )
+            .reset_index()
+        )
+        # NaN (not 0) for cells with no occupied bins at all -- otherwise an empty cell
+        # would paint bright red ("0% fast-mover") indistinguishably from a cell that's
+        # fully occupied by slow movers, which is a different, worse situation.
+        heat_agg["fast_pct"] = (100.0 * heat_agg["fast"] / heat_agg["occupied"].replace(0, np.nan)).round(1)
+        heatmap = (
+            alt.Chart(heat_agg)
+            .mark_rect()
+            .encode(
+                x=alt.X("aisle:O", title="Aisle (1 = closest to dispatch .. 50 = farthest)"),
+                y=alt.Y("level:O", title="Level"),
+                color=alt.condition(
+                    "isValid(datum.fast_pct)",
+                    alt.Color(
+                        "fast_pct:Q",
+                        scale=alt.Scale(scheme="redyellowgreen", domain=[0, 100]),
+                        title="% Occupied = Fast-Mover SKU",
+                    ),
+                    alt.value("#2b2b2b"),
+                ),
+                tooltip=["aisle", "level", "zone", "fast_pct", "occupied", "total"],
+            )
+            .properties(height=180)
+        )
+        st.altair_chart(heatmap, use_container_width=True)
+        st.caption("Dark grey = no occupied bins in that aisle/level right now (e.g. all empty or held), not 0% fast-mover.")
+
         st.markdown("**Audit Log (`audit_log` SQLite table + CSV mirror)**")
         if audit_df.empty:
             st.caption("No Approve/Reject decisions committed yet. Use Tab 1 to approve or reject a chain.")
         else:
             st.dataframe(audit_df, use_container_width=True, hide_index=True)
+
+            st.markdown("**Jump to Bin/SKU Glance**")
+            jump_id = st.selectbox(
+                "Pick an audit entry to inspect its vacancy bin",
+                options=audit_df["id"].tolist(),
+                format_func=lambda i: (
+                    f"#{i} -- {audit_df.loc[audit_df['id'] == i, 'action'].iloc[0]} -- "
+                    f"{audit_df.loc[audit_df['id'] == i, 'vacancy_bin_id'].iloc[0]} -- "
+                    f"{audit_df.loc[audit_df['id'] == i, 'timestamp'].iloc[0]}"
+                ),
+                key="audit_jump_pick",
+            )
+            if st.button("🔍 Open This Bin's Glance"):
+                jump_bin = audit_df.loc[audit_df["id"] == jump_id, "vacancy_bin_id"].iloc[0]
+                # Streamlit can't programmatically switch the visible tab, so this result
+                # renders right here instead of asking the planner to go find Tab 1 -- it
+                # also stages the same bin into Tab 1's search box (via the pending-key
+                # handoff in main()) as a convenience if they do switch over.
+                st.session_state["glance_jump_result"] = jump_bin
+                st.session_state["glance_query_pending"] = jump_bin
+
+            jump_result = st.session_state.get("glance_jump_result")
+            if jump_result:
+                st.divider()
+                st.caption(f"Showing live state + history for `{jump_result}` (also staged into Tab 1's 🔍 Glance search box):")
+                _render_glance_result(DEFAULT_DB_PATH, jump_result)
 
     # ------------------------------------------------------------------
     # TAB 5: LIVE SHIFT PLAYBACK (5 scripted multi-step day scenarios)

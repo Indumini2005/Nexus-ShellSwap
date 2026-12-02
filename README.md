@@ -6,22 +6,109 @@ ShellSwap tackles **slotting drift** in cramped mid-sized urban distribution war
 
 ---
 
-## Architecture (7-Stage Pipeline)
+## Architecture
 
-1. **SQLite + CSV Mirror** (`shellswap/db.py`, `shellswap/warehouse_gen.py`): 5,000 storage bins (`50 aisles × 25 racks × 4 levels`), 4,000 SKUs, 120 days of demand history, and CSV export/import interoperability.
-2. **Vacancy Event & Hold** (`shellswap/gate.py`): Emptied bin is flagged `"held"` so inbound putaway does not claim it mid-planning.
-3. **Fast-Mover Demand Model** (`shellswap/forecaster.py`): `scikit-learn` `GradientBoostingRegressor` trained on recent pick rates (`7d/14d/30d/60d`), trend, and calendar seasonality, benchmarked transparently against a 14-day moving-average baseline.
-4. **Deterministic Bounded Chain Solver** (`shellswap/solver.py`): Depth-limited search (`2 ≤ k ≤ 5`) starting at the vacancy, maximizing daily travel savings $\Delta D$ minus move-effort cost (or returning `"no chain"` when no net-positive cascade exists).
-5. **Deterministic Rule Validator** (`shellswap/validator.py`): Pure conditional Python rules (zero ML) enforcing weight limits, temperature zones (`ambient`/`chilled`/`frozen`), location size classes (`S`/`M`/`L`), expiry-order/FEFO protection, and blocked aisles.
-6. **Streamlit Shift Planner Dashboard** (`app.py`): Plain-language chain summary, metres saved, move cost, warnings, 30-day KPI replay charts, and the 3 runnable reviewer scenarios.
-7. **Human-Gated Commit** (`shellswap/gate.py`): Clicking **Approve** re-verifies live bin states, commits all moves in one SQLite transaction, and appends to `audit_log`; clicking **Reject** leaves bin assignments untouched.
+### The pipeline (every proposed chain goes through all of this)
+
+| # | Stage | Component | Type |
+|---|-------|-----------|------|
+| 1 | Data | `shellswap/db.py`, `shellswap/warehouse_gen.py` — 5,000 bins (`50 aisles × 25 racks × 4 levels`), 4,000 SKUs, 120 days of demand history, SQLite + CSV mirror | Data |
+| 2 | Vacancy trigger | `shellswap/gate.py::hold_vacancy_bin` — emptied bin flagged `'held'` so inbound putaway can't claim it mid-planning | Rule |
+| 3 | Demand model | `shellswap/forecaster.py` — `scikit-learn` `GradientBoostingRegressor` on recent pick rates (7d/14d/30d/60d), trend, and calendar seasonality; benchmarked against a 14-day moving-average baseline | Machine learning |
+| 4 | Chain solver | `shellswap/solver.py` — depth-limited DFS (`2 ≤ k ≤ 5`) from the vacancy, maximizing net daily travel saved (`ΔD`) minus move-effort cost; returns `None` ("no chain") when nothing clears the cost | Optimisation |
+| 5 | Rule validator | `shellswap/validator.py` — pure conditional Python (zero ML): weight limits, temperature zones (`ambient`/`chilled`/`frozen`), size classes (`S`/`M`/`L`), expiry-order/FEFO, blocked aisles | Deterministic code |
+| 6 | Planner dashboard | `app.py` — chain preview, metres saved, warnings, KPI replay, reviewer scenarios | Human |
+| 7 | Gated commit | `shellswap/gate.py::approve_chain` / `reject_chain` — **Approve** re-verifies live state, commits all moves in one SQLite transaction, appends to `audit_log`; **Reject** leaves bin assignments untouched | Gated write |
+
+**Vacancy triggers are pluggable.** Any process that writes `status = 'held'` into the shared `bins` table counts as a trigger — Tab 1's manual dropdown, Tab 5's scripted playback, and the standalone **POS/Inventory app** (`pos_app.py`, see below) all produce the exact same event, and the solver/validator/gate pipeline downstream can't tell them apart.
+
+### Two apps, one shared database
+
+```
+                         data/shellswap.db  (single SQLite file)
+                      ┌───────────────────────────────┐
+                      │ skus · bins · pick_history ·   │
+                      │ audit_log · sales_log ·        │
+                      │ sim_meta                       │
+                      └───────────────┬───────────────┘
+                     reads & writes   │   reads & writes
+              ┌──────────────────────┼──────────────────────┐
+              │                      │                      │
+      app.py (port 8501)                          pos_app.py (port 8502)
+      ShellSwap Planner Dashboard                  Inventory & Sales Desk (demo)
+      · Tabs 1-5 (see below)                       · Stands in for a real POS/WMS
+      · Solves, validates, gates every chain        · "Record Sale" = dispense the
+      · Tab 1 also watches for bins held by           last unit from a bin -> calls
+        anything OTHER than itself (a 🔔 banner        the same hold_vacancy_bin() and
+        surfaces these as "externally-triggered        logs to sales_log
+        vacancies") and proposes a chain on demand
+```
+
+This is deliberately **two separate Streamlit processes**, not one script simulating both sides — it demonstrates the proposal's core claim (Section 05: "A location becomes empty... ShellSwap detects it") with a genuinely external system, not a scripted stand-in. There is no push notification between the two processes (Streamlit has none); the planner has to click **📥 Check for New Vacancies** on Tab 1 to pick up a sale, which mirrors a real planner periodically checking their WMS.
+
+### Dashboard tabs (`app.py`)
+
+1. **Shift Planner Desk** — manual vacancy trigger (dropdown or exact `bin_id`), the proposed chain, Approve/Reject/Suggest-Another gate, and:
+   - **🔔 Externally-triggered vacancy banner** — any bin held by something other than this dashboard (chiefly `pos_app.py`) shows up here with a one-click **Check for New Vacancies** action.
+   - **📊 Why this chain?** — on-demand preview of the next-best alternative chain(s), computed by re-running the solver with the current chain's source bins excluded.
+   - **🗺️ Chain floorplan** — small aisle/rack scatter plot showing exactly which bins the proposed chain touches and in which direction.
+   - **🔍 Bin / SKU Glance** — search any `bin_id` or `sku_id` to see its live state (read straight from SQLite) plus every past Approve/Reject decision that ever touched it, however many approvals ago.
+2. **30-Day KPI Replay** — ShellSwap vs. no-ShellSwap control on identical seeded data; Zone A fast-mover share, pick-travel reduction, planner effort, rule violations; model-vs-baseline comparison table; CSV export of the daily series; and a **second-seed overlay** to check the trend isn't a single-seed artifact.
+3. **Reviewer Scenarios** — 4 runnable, repeatable scenarios (see below), each on an isolated DB clone.
+4. **Floorplan & Audit Log** — zone occupancy summary, a **fast-mover slotting heatmap** (aisle × level, colored by % of occupied bins holding a top-20%-velocity SKU; dark grey = no occupied bins in that cell, not "0% fast-mover"), the full `audit_log`, and a **jump-to-glance** control that renders a chosen audit entry's bin inline (live state + history) without needing to switch tabs.
+5. **Live Shift Playback** — 5 scripted, multi-step "shift" scenarios that trigger vacancies automatically at pre-set steps, on the **same shared warehouse** as Tab 1. Starting a scenario resets the shared DB to its seeded Day-0 state first — see *Why Tab 5 resets the warehouse* below.
+
+### Why Tab 5 resets the warehouse on start
+
+Tab 5's scenarios run on the same shared database as Tab 1 and Tab 4 (`shellswap/day_scenarios.py`) so every Approve/Reject made while stepping through a scenario shows up immediately in Tab 1's KPI strip and Tab 4's audit log — real integration, not a sandboxed demo. To stay repeatable, each step picks a vacancy deterministically ("the lowest occupied `bin_id` in zone X"), which only produces the same walkthrough every run if the warehouse starts from the same known Day-0 baseline (Assumption A2: ~55% Zone A fast-mover share). So clicking **Start/Restart** resets the shared DB first, which also clears any in-progress manual vacancy on Tab 1 — a conscious trade-off (reproducible, shared-state demonstration) over preserving unrelated in-progress work, surfaced with an in-app warning before it happens.
 
 ---
 
 ## Data Honesty Statement
 
-- **Real Demand & Seasonality**: Daily SKU pick counts and pre-Christmas surge come from **Online Retail II** (Chen, 2012, UCI Machine Learning Repository, CC BY 4.0).
+- **Real Demand & Seasonality**: Daily SKU pick counts and the pre-Christmas surge come from **Online Retail II** (Chen, 2012, UCI Machine Learning Repository, CC BY 4.0).
 - **Synthetic Warehouse Attributes**: Floorplan geometry (5,000 bins, 500-bin Zone A), Day-0 slotting drift (~55% Zone A fast-mover share), pallet weights, temperature zones, size classes, and expiry days are deterministically generated from a seed (`seed=42`).
+- **Sales/POS data** (`sales_log`, written by `pos_app.py`) is synthetic demo activity, not drawn from the Online Retail II dataset — it exists only to demonstrate the external-trigger pathway.
+
+---
+
+## Project Structure
+
+```
+app.py                      Main ShellSwap Planner Dashboard (Streamlit, port 8501 by default)
+pos_app.py                  Inventory & Sales Desk demo app (Streamlit, port 8502 by default)
+                             -- shares data/shellswap.db with app.py; see "Two apps" above
+setup_and_run.bat            One-command Windows setup + verification + optional UI launch
+requirements.txt             Pinned/ranged dependencies
+
+shellswap/
+  data_loader.py             Downloads & preprocesses Online Retail II (Chen, 2012, CC BY 4.0)
+  warehouse_gen.py           Seeded synthetic warehouse generator (bins, SKUs, Day-0 drift)
+  db.py                      SQLite schema (skus, bins, pick_history, audit_log, sales_log,
+                              sim_meta) + CSV mirror export/import
+  forecaster.py               Fast-mover demand model (GBR vs. moving-average baseline)
+  solver.py                  Deterministic bounded vacancy-chain solver (k <= 5)
+  validator.py                Deterministic safety rule validator (zero ML)
+  gate.py                    Human-approval gate: hold / release / approve / reject,
+                              with live-state re-verification at commit time
+  simulation.py               30-day ShellSwap-vs-control replay simulation
+  scenarios.py                4 repeatable reviewer scenarios (Tab 3), each on a DB clone
+  day_scenarios.py             5 scripted multi-step "live shift" scenarios (Tab 5)
+
+scripts/
+  setup_and_run.py            Bootstraps the DB, runs the 30-day replay + all 4 scenarios,
+                               optionally launches the dashboard
+
+tests/                       pytest suite covering the forecaster, validator, solver, gate,
+                              warehouse generator, replay, and all 4 reviewer scenarios
+
+data/
+  raw/                        Downloaded Online Retail II source data
+  processed/                  Cached demand panel, replay report, model comparison JSON,
+                               and the 4 scenarios' isolated DB clones
+  shellswap.db                 The live, shared SQLite warehouse (created on first run)
+  processed/mirror/            CSV mirror of every core table, kept in sync on every commit
+```
 
 ---
 
@@ -41,6 +128,20 @@ pip install -r requirements.txt
 python scripts/setup_and_run.py --seed 42 --launch-ui
 ```
 
+### Running both apps together (to demo the POS/Inventory trigger)
+
+Open two terminals:
+
+```bash
+# Terminal 1 -- the main dashboard
+streamlit run app.py --server.port 8501
+
+# Terminal 2 -- the POS/Inventory demo app (shares the same data/shellswap.db)
+streamlit run pos_app.py --server.port 8502
+```
+
+Then: record a sale in the `8502` tab -> switch to the `8501` tab, Tab 1, and click **📥 Check for New Vacancies** under the 🔔 banner -> review and Approve/Reject exactly as with any manually-triggered chain.
+
 To run the automated test suite:
 ```bash
 pytest -v
@@ -48,8 +149,9 @@ pytest -v
 
 ---
 
-## Three Repeatable Reviewer Scenarios (Tab 3 in Dashboard)
+## Four Repeatable Reviewer Scenarios (Tab 3 in Dashboard)
 
 1. **Seasonal Surge**: Triggers a December-peak vacancy and generates a valid 3–5 move chain showing exact metres/day saved and move-effort cost.
 2. **Constraint Safety**: Injects a high-demand `frozen` SKU and blocks an entire aisle; verifies that unsafe moves are rejected and any proposed chain respects both constraints.
 3. **Human Gate**: Verifies **Reject** leaves all SKU-to-bin assignments unchanged and **Approve** commits atomically and records an `audit_log` entry.
+4. **No Chain Is a Valid Output**: Sets the move-effort cost far beyond any realistic travel saving and verifies the solver correctly returns `None` rather than forcing through an unprofitable chain — proving "no chain" is a deliberate, tested output, not a missing case.

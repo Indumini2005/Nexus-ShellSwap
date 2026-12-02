@@ -18,6 +18,7 @@ from shellswap.scenarios import (
     run_scenario_1_seasonal_surge,
     run_scenario_2_constraint_safety,
     run_scenario_3_human_gate,
+    run_scenario_4_no_chain_needed,
 )
 from shellswap.simulation import run_30_day_replay
 from shellswap.warehouse_gen import initialize_warehouse_db
@@ -25,7 +26,7 @@ from shellswap.warehouse_gen import initialize_warehouse_db
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Initialize ShellSwap warehouse DB, run 30-day KPI replay & 3 scenarios."
+        description="Initialize ShellSwap warehouse DB, run 30-day KPI replay & 4 scenarios."
     )
     parser.add_argument("--seed", type=int, default=42, help="Random seed (default: 42)")
     parser.add_argument(
@@ -60,17 +61,23 @@ def main() -> None:
     kpi_summary = {k: v for k, v in report.to_dict().items() if k != "daily_series"}
     print("      30-day KPI report:", json.dumps(kpi_summary, indent=2))
 
-    print("[4/4] Running all 3 competition reviewer scenarios...")
+    print("[4/4] Running all 4 competition reviewer scenarios...")
     s1 = run_scenario_1_seasonal_surge(DEFAULT_DB_PATH)
     s2 = run_scenario_2_constraint_safety(DEFAULT_DB_PATH)
     s3 = run_scenario_3_human_gate(DEFAULT_DB_PATH)
+    s4 = run_scenario_4_no_chain_needed(DEFAULT_DB_PATH)
     print(
         f"      Scenario 1: {s1['passed']} ({s1['chain_length']} moves, {s1['net_delta_d_m']:+.1f} m/day) | "
-        f"Scenario 2: {s2['passed']} | Scenario 3: {s3['passed']}"
+        f"Scenario 2: {s2['passed']} | Scenario 3: {s3['passed']} | Scenario 4: {s4['passed']}"
     )
 
     if args.launch_ui:
         print("Launching Streamlit Planner Dashboard...")
+        print(
+            "Tip: to also demo the POS/Inventory trigger, run "
+            "'streamlit run pos_app.py --server.port 8502' in a second terminal -- "
+            "it shares this same warehouse database."
+        )
         subprocess.run(
             [sys.executable, "-m", "streamlit", "run", str(ROOT_DIR / "app.py")],
             check=True,

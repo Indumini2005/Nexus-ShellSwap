@@ -69,6 +69,15 @@ CREATE TABLE IF NOT EXISTS sim_meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS sales_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    timestamp TEXT NOT NULL,
+    bin_id TEXT NOT NULL,
+    sku_id TEXT NOT NULL,
+    description TEXT NOT NULL,
+    sold_by TEXT NOT NULL
+);
 """
 
 
@@ -88,6 +97,7 @@ def init_schema(conn: sqlite3.Connection, reset: bool = False) -> None:
         conn.executescript(
             """
             DROP TABLE IF EXISTS audit_log;
+            DROP TABLE IF EXISTS sales_log;
             DROP TABLE IF EXISTS pick_history;
             DROP TABLE IF EXISTS bins;
             DROP TABLE IF EXISTS skus;
@@ -106,7 +116,7 @@ def export_csv_mirror(
     mirror_dir = Path(mirror_dir)
     mirror_dir.mkdir(parents=True, exist_ok=True)
     paths: dict[str, Path] = {}
-    for table in ("skus", "bins", "pick_history", "audit_log"):
+    for table in ("skus", "bins", "pick_history", "audit_log", "sales_log"):
         df = pd.read_sql_query(f"SELECT * FROM {table}", conn)
         out_path = mirror_dir / f"{table}.csv"
         df.to_csv(out_path, index=False)
@@ -121,7 +131,7 @@ def import_csv_mirror(
     """Load skus, bins, pick_history, and audit_log CSV exports into a fresh SQLite DB."""
     mirror_dir = Path(mirror_dir)
     init_schema(conn, reset=True)
-    for table in ("skus", "bins", "pick_history", "audit_log"):
+    for table in ("skus", "bins", "pick_history", "audit_log", "sales_log"):
         csv_path = mirror_dir / f"{table}.csv"
         if csv_path.exists():
             df = pd.read_csv(csv_path)

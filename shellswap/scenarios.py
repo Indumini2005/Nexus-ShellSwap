@@ -1,4 +1,4 @@
-"""Three runnable and repeatable reviewer scenarios (Proposal Section 06)."""
+"""Four runnable and repeatable reviewer scenarios (Proposal Section 06)."""
 
 from __future__ import annotations
 
@@ -283,6 +283,81 @@ def run_scenario_3_human_gate(
             "db_unchanged_after_reject": snapshot_after_reject == snapshot_before,
             "db_updated_after_approve": snapshot_after_approve != snapshot_before,
             "audit_entries": audit_rows,
+        }
+    finally:
+        conn.close()
+
+
+def run_scenario_4_no_chain_needed(
+    source_db: Path = DEFAULT_DB_PATH,
+    work_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Scenario 4: 'No chain' is itself a valid, correctly-produced solver output.
+
+    Picks an ordinary occupied vacancy and sets the move-effort cost so high that it
+    exceeds the single largest possible one-move benefit anywhere in this warehouse
+    (max predicted picks/day x max distance range), so no 2-to-5 move cascade can ever
+    clear it, however the demand is distributed. This proves the solver declines to
+    force through an unprofitable chain rather than always finding *something* to
+    propose -- directly backing the "0 rule/economic violations" KPI claim in Section 07,
+    and the design note in Section 06 that "no chain" is a valid output covered by its
+    own unit test.
+
+    The threshold is derived from the live data rather than hardcoded: a fixed constant
+    tuned against one demand distribution (e.g. Online Retail II) is not guaranteed to
+    still be prohibitive against a different one (a synthetic test fixture's heavy-tailed
+    SKU velocities, for instance), so this computes a bound that holds for any data.
+    """
+    work_dir = work_dir or (source_db.parent / "processed" / "scenarios")
+    scen_db = work_dir / "scenario_4_no_chain.db"
+    conn = _clone_db_for_scenario(source_db, scen_db)
+    try:
+        picks_df = pd.read_sql_query("SELECT * FROM pick_history", conn)
+        forecaster = FastMoverForecaster(seed=42)
+        forecaster.fit_and_validate(picks_df, history_days=90)
+        preds = forecaster.predict_sku_velocities(picks_df, cutoff_day=105)
+
+        vac_row = conn.execute(
+            """
+            SELECT bin_id FROM bins
+            WHERE zone = 'C' AND temp_zone = 'ambient' AND status = 'occupied' AND is_blocked = 0
+            ORDER BY bin_id ASC LIMIT 1
+            """
+        ).fetchone()
+        vacancy_bin_id = vac_row["bin_id"]
+        hold_vacancy_bin(conn, vacancy_bin_id, force_empty_if_occupied=True)
+
+        bins_by_id, skus_by_id = load_state_dicts(conn)
+
+        max_pred_pick = max(preds.values(), default=0.0)
+        dist_bounds = conn.execute("SELECT MIN(distance_m), MAX(distance_m) FROM bins").fetchone()
+        max_dist_range = float(dist_bounds[1]) - float(dist_bounds[0])
+        # 2x safety margin over the single largest possible one-move benefit in this
+        # warehouse: no move, and therefore no chain, can ever clear this per-move cost.
+        prohibitive_move_cost = round(2.0 * max_pred_pick * max_dist_range + 1.0, 2)
+
+        chain = solve_vacancy_chain(
+            vacancy_bin_id,
+            bins_by_id=bins_by_id,
+            skus_by_id=skus_by_id,
+            predicted_picks=preds,
+            move_cost_per_move_m=prohibitive_move_cost,
+        )
+        assert chain is None, "Expected solver to decline under a prohibitive move cost."
+
+        return {
+            "scenario": "4. No Chain Is a Valid Output",
+            "passed": True,
+            "vacancy_bin_id": vacancy_bin_id,
+            "move_cost_per_move_m": prohibitive_move_cost,
+            "chain_proposed": False,
+            "plain_summary": (
+                f"Vacancy at {vacancy_bin_id}: solver correctly returned No Chain -- every "
+                f"candidate cascade's travel saving fails to clear the "
+                f"{prohibitive_move_cost:,.0f} m/day move-effort cost, so nothing is pushed "
+                "to the planner and no bin assignment is touched. 'No chain' is itself a "
+                "valid, tested solver output, not a failure mode."
+            ),
         }
     finally:
         conn.close()
